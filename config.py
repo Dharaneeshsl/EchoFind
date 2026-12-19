@@ -37,9 +37,9 @@ PITCH_SHIFT_RANGE = 2  # semitones
 TIME_STRETCH_RANGE = (0.8, 1.2)
 
 # Paths
-DATA_DIR = "data/fma_small"
-WEIGHTS_DIR = "weights"
-RESULTS_DIR = "results"
+DATA_DIR = os.getenv("ECHOFIND_DATA_DIR", "data/fma_small")
+WEIGHTS_DIR = os.getenv("ECHOFIND_WEIGHTS_DIR", "weights")
+RESULTS_DIR = os.getenv("ECHOFIND_RESULTS_DIR", "results")
 os.makedirs(WEIGHTS_DIR, exist_ok=True)
 os.makedirs(RESULTS_DIR, exist_ok=True)
 

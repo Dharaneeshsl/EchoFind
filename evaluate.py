@@ -5,17 +5,14 @@ import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
 import numpy as np
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import f1_score, classification_report
-from sklearn.model_selection import train_test_split
 import os
-import glob
+from pathlib import Path
 import pandas as pd
 from tqdm import tqdm
 from typing import Tuple, Dict, Optional
 import config
 from model import ResNetEncoder
-from audio_processing import preprocess_audio
+from audio_processing import clip_spectrogram, find_audio_files, load_audio
 
 
 class LabeledAudioDataset(Dataset):
@@ -34,20 +31,7 @@ class LabeledAudioDataset(Dataset):
         label = self.labels[idx]
         track_id = self.track_ids[idx]
         
-        # Preprocess (same as training, but NO augmentation)
-        spectrogram = preprocess_audio(audio_path, normalize=True)
-        
-        # Pad or crop to consistent length
-        target_frames = int(5 * config.SAMPLE_RATE / config.HOP_LENGTH)
-        if spectrogram.shape[2] < target_frames:
-            pad_size = target_frames - spectrogram.shape[2]
-            spectrogram = torch.nn.functional.pad(
-                spectrogram, (0, pad_size), mode='constant', value=0
-            )
-        elif spectrogram.shape[2] > target_frames:
-            start = (spectrogram.shape[2] - target_frames) // 2
-            spectrogram = spectrogram[:, :, start:start + target_frames]
-        
+        spectrogram = clip_spectrogram(load_audio(audio_path))
         return spectrogram, label, track_id
 
 
@@ -87,66 +71,87 @@ def load_fma_labels(data_dir: str = config.DATA_DIR) -> Dict[str, int]:
     Load genre labels from FMA dataset.
     Maps track ID filenames (e.g., '000002.mp3', '000002', '2.mp3') to integer genre class IDs.
     """
-    genre_to_id = {}
-    track_to_label = {}
-    
-    # Try to load from tracks.csv if available
-    tracks_csv = os.path.join(data_dir, 'tracks.csv')
-    if not os.path.exists(tracks_csv):
-        parent_tracks_csv = os.path.join(os.path.dirname(data_dir), 'tracks.csv')
-        if os.path.exists(parent_tracks_csv):
-            tracks_csv = parent_tracks_csv
-            
-    if os.path.exists(tracks_csv):
+    root = Path(data_dir)
+    candidates = (root / "tracks.csv", root.parent / "tracks.csv", root.parent / "fma_metadata" / "tracks.csv")
+    tracks_csv = next((path for path in candidates if path.is_file()), None)
+    if tracks_csv is None:
+        raise FileNotFoundError("FMA tracks.csv is required for genre evaluation. See README.md.")
+
+    metadata = pd.read_csv(tracks_csv, index_col=0, header=[0, 1])
+    if ("track", "genre_top") not in metadata:
+        raise ValueError(f"{tracks_csv} does not contain the FMA track/genre_top column.")
+    genres = metadata[("track", "genre_top")].dropna()
+    genre_ids = {genre: index for index, genre in enumerate(sorted(genres.unique()))}
+    labels = {}
+    for track_id, genre in genres.items():
         try:
-            try:
-                df = pd.read_csv(tracks_csv, index_col=0, header=[0, 1])
-            except Exception:
-                df = pd.read_csv(tracks_csv, index_col=0)
-                
-            genre_col = None
-            for col in df.columns:
-                col_str = str(col).lower()
-                if 'genre' in col_str or 'genre_top' in col_str:
-                    genre_col = col
-                    break
-                    
-            if genre_col is not None:
-                for idx, row in df.iterrows():
-                    genre = row[genre_col]
-                    if pd.notna(genre) and str(genre).strip() != '':
-                        if genre not in genre_to_id:
-                            genre_to_id[genre] = len(genre_to_id)
-                        label_id = genre_to_id[genre]
-                        
-                        try:
-                            int_id = int(idx)
-                            track_to_label[f"{int_id:06d}.mp3"] = label_id
-                            track_to_label[f"{int_id:06d}"] = label_id
-                            track_to_label[f"{int_id}.mp3"] = label_id
-                            track_to_label[str(int_id)] = label_id
-                        except (ValueError, TypeError):
-                            track_to_label[str(idx)] = label_id
-        except Exception as e:
-            print(f"Error loading tracks.csv: {e}")
-    
-    # If no CSV, map track IDs to 8 standard FMA genre classes (0..7)
-    if len(track_to_label) == 0:
-        print("Note: tracks.csv not found. Mapping track IDs to 8 standard FMA genre classes (0..7).")
-        audio_extensions = ['*.mp3', '*.wav', '*.flac', '*.ogg', '*.m4a']
-        for ext in audio_extensions:
-            pattern = os.path.join(data_dir, '**', ext)
-            for audio_file in glob.glob(pattern, recursive=True):
-                track_id = os.path.basename(audio_file)
-                base_id = os.path.splitext(track_id)[0]
-                try:
-                    genre_id = int(base_id) % 8
-                except ValueError:
-                    genre_id = hash(base_id) % 8
-                track_to_label[track_id] = genre_id
-                track_to_label[base_id] = genre_id
-    
-    return track_to_label
+            track_id = int(track_id)
+        except (TypeError, ValueError):
+            continue
+        for key in (str(track_id), f"{track_id:06d}", f"{track_id}.mp3", f"{track_id:06d}.mp3"):
+            labels[key] = genre_ids[genre]
+    return labels
+
+
+
+def _stratified_split(embeddings, labels, train_ratio):
+    if not 0 < train_ratio < 1:
+        raise ValueError("The labeled training fraction must be between 0 and 1.")
+    rng = np.random.default_rng(config.RANDOM_SEED)
+    train_rows, test_rows = [], []
+    for label in np.unique(labels):
+        rows = rng.permutation(np.flatnonzero(labels == label))
+        if len(rows) < 2:
+            raise ValueError("Each genre needs at least two labeled samples.")
+        count = min(len(rows) - 1, max(1, round(len(rows) * train_ratio)))
+        train_rows.extend(rows[:count])
+        test_rows.extend(rows[count:])
+    return embeddings[train_rows], embeddings[test_rows], labels[train_rows], labels[test_rows]
+
+
+class TorchLinearProbe:
+    """L2-regularized multinomial logistic regression on frozen embeddings."""
+
+    def fit(self, embeddings, labels):
+        self.classes_, indices = np.unique(labels, return_inverse=True)
+        features = torch.from_numpy(np.ascontiguousarray(embeddings)).double()
+        targets = torch.from_numpy(indices)
+        self.model = nn.Linear(features.shape[1], len(self.classes_), dtype=torch.float64)
+        with torch.no_grad():
+            self.model.weight.zero_()
+            self.model.bias.zero_()
+        optimizer = torch.optim.LBFGS(self.model.parameters(), max_iter=100, line_search_fn="strong_wolfe")
+
+        def objective():
+            optimizer.zero_grad()
+            loss = nn.functional.cross_entropy(self.model(features), targets)
+            loss = loss + self.model.weight.square().sum() / (2 * len(features))
+            loss.backward()
+            return loss
+
+        optimizer.step(objective)
+        return self
+
+    @torch.inference_mode()
+    def predict(self, embeddings):
+        features = torch.from_numpy(np.ascontiguousarray(embeddings)).double()
+        return self.classes_[self.model(features).argmax(dim=1).numpy()]
+
+
+def _classification_summary(labels, predictions):
+    classes = sorted(set(labels) | set(predictions))
+    report = [f"{'Genre':>8} {'Precision':>10} {'Recall':>10} {'F1':>10} {'Support':>10}"]
+    weighted = 0.0
+    for label in classes:
+        actual, predicted = labels == label, predictions == label
+        true_positives = np.count_nonzero(actual & predicted)
+        support = np.count_nonzero(actual)
+        precision = true_positives / max(1, np.count_nonzero(predicted))
+        recall = true_positives / max(1, support)
+        f1 = 2 * true_positives / max(1, support + np.count_nonzero(predicted))
+        weighted += f1 * support
+        report.append(f"{label:>8} {precision:>10.4f} {recall:>10.4f} {f1:>10.4f} {support:>10}")
+    return weighted / len(labels), "\n".join(report)
 
 
 def linear_probe_evaluation(
@@ -158,6 +163,15 @@ def linear_probe_evaluation(
     Evaluate encoder using linear probe on genre classification.
     Uses only train_ratio (default 10%) of labeled data.
     """
+    try:
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.metrics import f1_score, classification_report
+        from sklearn.model_selection import train_test_split
+    except ImportError:
+        backend = "pytorch"
+    else:
+        backend = "scikit-learn"
+
     print("=" * 60)
     print("Linear Probe Evaluation")
     print("=" * 60)
@@ -169,7 +183,7 @@ def linear_probe_evaluation(
     # Load encoder
     encoder = ResNetEncoder(embedding_dim=config.EMBEDDING_DIM).to(device)
     if os.path.exists(encoder_path):
-        checkpoint = torch.load(encoder_path, map_location=device)
+        checkpoint = torch.load(encoder_path, map_location=device, weights_only=True)
         if 'encoder_state_dict' in checkpoint:
             encoder.load_state_dict(checkpoint['encoder_state_dict'])
         else:
@@ -184,31 +198,22 @@ def linear_probe_evaluation(
     print("Loading labels...")
     label_dict = load_fma_labels(data_dir)
     
-    if len(label_dict) == 0:
-        print("Warning: No labels found. Skipping linear probe evaluation.")
-        return None
-    
-    # Find audio files with labels
-    audio_extensions = ['*.mp3', '*.wav', '*.flac', '*.ogg', '*.m4a']
-    audio_files = []
-    labels = []
-    track_ids = []
-    
-    for ext in audio_extensions:
-        pattern = os.path.join(data_dir, '**', ext)
-        for audio_file in glob.glob(pattern, recursive=True):
-            track_id = os.path.basename(audio_file)
-            if track_id in label_dict:
-                audio_files.append(audio_file)
-                labels.append(label_dict[track_id])
-                track_ids.append(track_id)
-    
+    audio_files, labels, track_ids = [], [], []
+    for path in find_audio_files(data_dir):
+        if path.name not in label_dict:
+            continue
+        try:
+            load_audio(path)
+        except ValueError as error:
+            print(f"Skipping {path}: {error}")
+            continue
+        audio_files.append(path)
+        labels.append(label_dict[path.name])
+        track_ids.append(path.name)
+    if not audio_files:
+        raise ValueError(f"No readable audio with FMA genre labels in {data_dir}.")
     print(f"Found {len(audio_files)} labeled audio files")
-    
-    if len(audio_files) == 0:
-        print("No labeled files found. Skipping evaluation.")
-        return None
-    
+
     # Create dataset
     dataset = LabeledAudioDataset(audio_files, labels, track_ids)
     dataloader = DataLoader(
@@ -227,33 +232,33 @@ def linear_probe_evaluation(
     print(f"Number of classes: {len(np.unique(labels_array))}")
     
     # Split data (10% for training, 90% for testing)
-    X_train, X_test, y_train, y_test = train_test_split(
-        embeddings,
-        labels_array,
-        test_size=1.0 - train_ratio,
-        random_state=config.RANDOM_SEED
-    )
+    if backend == "scikit-learn":
+        X_train, X_test, y_train, y_test = train_test_split(
+            embeddings, labels_array, test_size=1.0 - train_ratio,
+            stratify=labels_array, random_state=config.RANDOM_SEED,
+        )
+        linear_probe = LogisticRegression(max_iter=1000, random_state=config.RANDOM_SEED)
+    else:
+        X_train, X_test, y_train, y_test = _stratified_split(embeddings, labels_array, train_ratio)
+        linear_probe = TorchLinearProbe()
     
     print(f"Training set: {len(X_train)} samples ({train_ratio*100:.1f}%)")
     print(f"Test set: {len(X_test)} samples ({(1-train_ratio)*100:.1f}%)")
     
     # Train linear probe
-    print("Training linear probe...")
-    linear_probe = LogisticRegression(
-        max_iter=1000,
-        random_state=config.RANDOM_SEED
-    )
+    print(f"Training linear probe with {backend}...")
     linear_probe.fit(X_train, y_train)
-    
-    # Evaluate
     y_pred = linear_probe.predict(X_test)
-    f1 = f1_score(y_test, y_pred, average='weighted')
+    if backend == "scikit-learn":
+        f1 = f1_score(y_test, y_pred, average="weighted", zero_division=0)
+        report_str = classification_report(y_test, y_pred, zero_division=0)
+    else:
+        f1, report_str = _classification_summary(y_test, y_pred)
     
     print("\n" + "=" * 60)
     print("Results")
     print("=" * 60)
     print(f"Weighted F1-Score: {f1:.4f}")
-    report_str = classification_report(y_test, y_pred)
     print("\nClassification Report:")
     print(report_str)
     
@@ -263,6 +268,7 @@ def linear_probe_evaluation(
     with open(eval_json_path, "w") as f:
         json.dump({
             "weighted_f1": float(f1),
+            "backend": backend,
             "train_ratio": float(train_ratio),
             "num_samples": int(len(embeddings)),
             "num_classes": int(len(np.unique(labels_array)))

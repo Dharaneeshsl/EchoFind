@@ -4,6 +4,7 @@ __pycache__/
 *$py.class
 *.so
 .Python
+.venv/
 env/
 venv/
 ENV/
@@ -34,6 +35,7 @@ wheels/
 
 # Data
 data/
+/fma_small.zip
 *.mp3
 *.wav
 *.flac

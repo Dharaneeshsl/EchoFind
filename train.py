@@ -1,265 +1,298 @@
-"""
-Training script for self-supervised contrastive learning with validation & AMP.
-"""
-import os
-import sys
+"""Train and resume the EchoFind SimCLR model."""
+import argparse
+from datetime import timedelta
+import hashlib
 import json
-import types
+import math
+from pathlib import Path
+from time import monotonic
+
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.optim as optim
 from torch.utils.data import DataLoader, Subset
-from tqdm import tqdm
 
 import config
 from dataset import ContrastiveAudioDataset, collate_fn
-from model import SimCLRModel
 from loss import NTXentLoss
+from model import SimCLRModel
 
 
-def set_seed(seed: int = config.RANDOM_SEED):
-    """Set random seed for reproducibility."""
+def set_seed(seed=config.RANDOM_SEED):
     torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
     np.random.seed(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
 
-def train_epoch(model, dataloader, criterion, optimizer, scaler, device):
-    """Train for one epoch with AMP & Embedding-Gathered Contrastive Loss over effective batch size 64."""
-    model.train()
-    total_loss = 0.0
-    num_batches = 0
-    accum_steps = getattr(config, 'GRADIENT_ACCUMULATION_STEPS', 4)
-    
-    optimizer.zero_grad()
-    pbar = tqdm(dataloader, desc="Training")
-    accum_z1, accum_z2 = [], []
-    
-    for i, (view1, view2) in enumerate(pbar):
-        view1 = view1.to(device)
-        view2 = view2.to(device)
-        
-        with torch.amp.autocast('cuda', enabled=config.USE_AMP):
-            z1 = model(view1)
-            z2 = model(view2)
-            
-        accum_z1.append(z1)
-        accum_z2.append(z2)
-        
-        if len(accum_z1) == accum_steps or (i + 1) == len(dataloader):
-            z1_cat = torch.cat(accum_z1, dim=0)
-            z2_cat = torch.cat(accum_z2, dim=0)
-            
-            with torch.amp.autocast('cuda', enabled=config.USE_AMP):
-                loss = criterion(z1_cat, z2_cat)
-            
-            if config.USE_AMP and device.type == 'cuda':
+class EpochDeadlineReached(Exception):
+    """Stop an unfinished epoch when the training time budget expires."""
+
+
+def run_epoch(
+    model, loader, criterion, device, optimizer=None, scaler=None, *, amp=False,
+    accumulation_steps=config.GRADIENT_ACCUMULATION_STEPS, deadline=None,
+):
+    training = optimizer is not None
+    model.train(training)
+    weighted_loss = 0.0
+    examples = 0
+    first_views, second_views = [], []
+
+    with torch.set_grad_enabled(training):
+        for step, batch in enumerate(loader, 1):
+            if deadline is not None and monotonic() >= deadline:
+                raise EpochDeadlineReached
+            if batch is not None:
+                view1, view2 = (view.to(device, non_blocking=True) for view in batch)
+                with torch.amp.autocast(device.type, enabled=amp):
+                    z1, z2 = model(torch.cat((view1, view2))).chunk(2)
+                first_views.append(z1)
+                second_views.append(z2)
+
+            if step % accumulation_steps and step != len(loader):
+                continue
+            if not first_views:
+                continue
+            z1, z2 = torch.cat(first_views), torch.cat(second_views)
+            first_views.clear()
+            second_views.clear()
+            count = len(z1)
+            if count < 2:
+                continue
+
+            # Keep the similarity matrix and temperature scaling in float32.
+            loss = criterion(z1.float(), z2.float())
+            if not torch.isfinite(loss):
+                raise RuntimeError("Non-finite contrastive loss. Training stopped.")
+            if training:
+                optimizer.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
                 scaler.step(optimizer)
                 scaler.update()
-                optimizer.zero_grad()
-            else:
-                loss.backward()
-                optimizer.step()
-                optimizer.zero_grad()
-                
-            total_loss += loss.item()
-            num_batches += 1
-            pbar.set_postfix({'loss': f"{loss.item():.4f}"})
-            accum_z1, accum_z2 = [], []
-            
-    return total_loss / num_batches if num_batches > 0 else 0.0
+                if step % 25 == 0 or step == len(loader):
+                    print(f"  Batch {step}/{len(loader)} | loss {loss.item():.4f}", flush=True)
+            weighted_loss += loss.item() * count
+            examples += count
+
+    if not examples:
+        raise ValueError("An epoch needs at least two readable tracks per split.")
+    return weighted_loss / examples, examples
 
 
-def validate(model, dataloader, criterion, device):
-    """Validate model with AMP."""
-    model.eval()
-    total_loss = 0.0
-    num_batches = 0
-    
-    with torch.no_grad():
-        for view1, view2 in tqdm(dataloader, desc="Validation"):
-            view1 = view1.to(device)
-            view2 = view2.to(device)
-            
-            with torch.amp.autocast('cuda', enabled=config.USE_AMP):
-                z1 = model(view1)
-                z2 = model(view2)
-                loss = criterion(z1, z2)
-            
-            total_loss += loss.item()
-            num_batches += 1
-    
-    return total_loss / num_batches if num_batches > 0 else 0.0
-
-
-class EarlyStopping:
-    """Early stopping based on validation loss to prevent overfitting."""
-    def __init__(self, patience=15, min_delta=1e-4):
-        self.patience = patience
-        self.min_delta = min_delta
-        self.counter = 0
-        self.best_loss = None
-        self.early_stop = False
-
-    def __call__(self, val_loss):
-        if self.best_loss is None:
-            self.best_loss = val_loss
-        elif val_loss > self.best_loss - self.min_delta:
-            self.counter += 1
-            if self.counter >= self.patience:
-                self.early_stop = True
-        else:
-            self.best_loss = val_loss
-            self.counter = 0
-
-
-def train():
-    """Main training function."""
-    set_seed()
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Using device: {device}")
-    
-    # Create dataset
-    print("Loading full dataset...")
-    full_dataset = ContrastiveAudioDataset(
-        data_dir=config.DATA_DIR,
-        augment=True,
-        use_pitch_shift=False,
-        use_time_stretch=False
-    )
-    
-    # Split into train and validation (90% train, 10% val)
-    dataset_size = len(full_dataset)
-    indices = list(range(dataset_size))
-    split = int(np.floor(config.VAL_SPLIT * dataset_size))
-    np.random.seed(config.RANDOM_SEED)
-    np.random.shuffle(indices)
-    train_indices, val_indices = indices[split:], indices[:split]
-    
-    train_dataset = Subset(full_dataset, train_indices)
-    val_dataset = Subset(full_dataset, val_indices)
-    
-    print(f"Train size: {len(train_dataset)}, Val size: {len(val_dataset)}")
-    
-    train_loader = DataLoader(
-        train_dataset, batch_size=config.BATCH_SIZE, shuffle=True,
-        num_workers=config.NUM_WORKERS, collate_fn=collate_fn, pin_memory=True,
-        persistent_workers=(config.NUM_WORKERS > 0)
-    )
-    val_loader = DataLoader(
-        val_dataset, batch_size=config.BATCH_SIZE, shuffle=False,
-        num_workers=config.NUM_WORKERS, collate_fn=collate_fn, pin_memory=True,
-        persistent_workers=(config.NUM_WORKERS > 0)
-    )
-    
-    # Create model
-    print("Initializing SimCLR model...")
-    model = SimCLRModel(
-        embedding_dim=config.EMBEDDING_DIM,
-        projection_dim=config.PROJECTION_DIM
-    ).to(device)
-    
-    # Loss, optimizer, scaler
-    criterion = NTXentLoss(temperature=config.TEMPERATURE)
-    optimizer = optim.AdamW(
-        model.parameters(), lr=config.LEARNING_RATE, weight_decay=config.WEIGHT_DECAY
-    )
-    scaler = torch.amp.GradScaler('cuda', enabled=config.USE_AMP)
-    
-    # Scheduler with 5 epoch warmup + Cosine Annealing
-    warmup_epochs = 5
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=config.NUM_EPOCHS - warmup_epochs, eta_min=1e-6
-    )
-    
-    def get_lr(epoch):
-        if epoch < warmup_epochs:
-            return config.LEARNING_RATE * (epoch + 1) / warmup_epochs
-        return None
-
-    early_stopping = EarlyStopping(patience=15)
-    
+def atomic_save(data, path):
+    temporary = path.with_suffix(".tmp")
     try:
-        from torch.utils.tensorboard import SummaryWriter
-        writer = SummaryWriter(log_dir=os.path.join(config.RESULTS_DIR, 'runs'))
-    except ImportError:
-        writer = None
+        torch.save(data, temporary)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
-    history = {'train_loss': [], 'val_loss': []}
-    best_val_loss = float('inf')
-    start_epoch = 0
 
-    checkpoint_path = os.path.join(config.WEIGHTS_DIR, 'best_model.pth')
-    if os.path.exists(checkpoint_path):
-        try:
-            checkpoint = torch.load(checkpoint_path, map_location=device)
-            if 'model_state_dict' in checkpoint:
-                model.load_state_dict(checkpoint['model_state_dict'])
-                if 'optimizer_state_dict' in checkpoint:
-                    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-                start_epoch = checkpoint.get('epoch', 0)
-                best_val_loss = checkpoint.get('val_loss', float('inf'))
-                print(f"[RESUMING] Successfully loaded checkpoint from Epoch {start_epoch} with Val Loss: {best_val_loss:.4f}")
-        except Exception as e:
-            print(f"[WARNING] Could not load existing checkpoint: {e}. Starting training from scratch.")
-    
-    print(f"Starting/Resuming full training from Epoch {start_epoch + 1} up to {config.NUM_EPOCHS} epochs...")
-    for epoch in range(start_epoch, config.NUM_EPOCHS):
-        lr = get_lr(epoch)
-        if lr is not None:
-            for param_group in optimizer.param_groups:
-                param_group['lr'] = lr
-        
-        current_lr = optimizer.param_groups[0]['lr']
-        print(f"\nEpoch {epoch+1}/{config.NUM_EPOCHS} | LR: {current_lr:.6f}")
-        
-        train_loss = train_epoch(model, train_loader, criterion, optimizer, scaler, device)
-        val_loss = validate(model, val_loader, criterion, device)
-        
-        history['train_loss'].append(train_loss)
-        history['val_loss'].append(val_loss)
-        
-        if writer is not None:
-            writer.add_scalar('Loss/train', train_loss, epoch)
-            writer.add_scalar('Loss/val', val_loss, epoch)
-            writer.add_scalar('LearningRate', current_lr, epoch)
-        
-        print(f"Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f}")
-        
-        if epoch >= warmup_epochs:
-            scheduler.step()
-            
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            print(f"New best validation loss: {best_val_loss:.4f}, saving checkpoint...")
-            checkpoint = {
-                'epoch': epoch + 1,
-                'model_state_dict': model.state_dict(),
-                'encoder_state_dict': model.encoder.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'val_loss': val_loss,
-            }
-            torch.save(checkpoint, os.path.join(config.WEIGHTS_DIR, 'best_model.pth'))
-            torch.save(model.encoder.state_dict(), os.path.join(config.WEIGHTS_DIR, 'encoder.pth'))
-            
-        early_stopping(val_loss)
-        if early_stopping.early_stop:
-            print("Early stopping triggered - model fully converged!")
+def train(
+    epochs=config.NUM_EPOCHS, batch_size=config.BATCH_SIZE, require_cuda=False, *,
+    use_amp=config.USE_AMP, use_cudnn=True, accumulation_steps=config.GRADIENT_ACCUMULATION_STEPS,
+    time_limit_minutes=None, initialize_from=None, check_only=False,
+):
+    if min(epochs, batch_size, accumulation_steps) < 1:
+        raise ValueError("Epochs, batch size, and accumulation steps must be positive.")
+    if batch_size * accumulation_steps < 2:
+        raise ValueError("The effective batch size must be at least two tracks for contrastive learning.")
+    deadline = None
+    if time_limit_minutes is not None:
+        if not math.isfinite(time_limit_minutes) or time_limit_minutes <= 0:
+            raise ValueError("The training time limit must be positive and finite.")
+        deadline = monotonic() + time_limit_minutes * 60
+    if require_cuda and not torch.cuda.is_available():
+        raise RuntimeError("CUDA was requested but PyTorch cannot access the GPU.")
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device_name = torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU"
+    print(f"{'Preflight' if check_only else 'Training'} device: {device_name}", flush=True)
+    torch.backends.cudnn.enabled = use_cudnn
+    amp = device.type == "cuda" and use_amp
+    set_seed()
+    data_dir = Path(config.DATA_DIR)
+    dataset = ContrastiveAudioDataset(data_dir)
+    count = len(dataset)
+    if count < 4:
+        raise ValueError("Training needs at least four audio files for disjoint training and validation splits.")
+
+    manifest = hashlib.sha256()
+    for path in dataset.audio_files:
+        stat = path.stat()
+        manifest.update(repr((path.relative_to(data_dir).as_posix(), stat.st_size, stat.st_mtime_ns)).encode())
+    signature = {
+        "catalog": manifest.hexdigest(),
+        "epochs": epochs,
+        "batch_size": batch_size,
+        "amp": amp,
+        "cudnn": use_cudnn,
+        "accumulation_steps": accumulation_steps,
+        "learning_rate": config.LEARNING_RATE,
+        "temperature": config.TEMPERATURE,
+        "seed": config.RANDOM_SEED,
+        "validation_fraction": config.VAL_SPLIT,
+    }
+    indices = np.random.default_rng(config.RANDOM_SEED).permutation(count).tolist()
+    val_size = max(2, min(count - 2, int(config.VAL_SPLIT * count)))
+    validation = ContrastiveAudioDataset(data_dir, augment=False, deterministic=True)
+    loader_options = dict(
+        batch_size=batch_size, num_workers=config.NUM_WORKERS,
+        collate_fn=collate_fn, pin_memory=device.type == "cuda",
+    )
+    train_loader = DataLoader(Subset(dataset, indices[val_size:]), shuffle=True, **loader_options)
+    val_loader = DataLoader(Subset(validation, indices[:val_size]), **loader_options)
+    print(f"Catalog: {count} files | train: {count - val_size} | validation: {val_size}", flush=True)
+
+    model = SimCLRModel().to(device)
+    criterion = NTXentLoss()
+    weights_dir = Path(config.WEIGHTS_DIR)
+    last_path = weights_dir / "last_model.pth"
+    best_path = weights_dir / "best_model.pth"
+    encoder_path = weights_dir / "encoder.pth"
+    history = []
+    best_val = math.inf
+    best_epoch = 0
+    checkpoint = None
+    if last_path.exists():
+        if initialize_from is not None:
+            raise ValueError("Initialize a separate run in a new ECHOFIND_WEIGHTS_DIR.")
+        checkpoint = torch.load(last_path, map_location="cpu", weights_only=True)
+        previous_signature = checkpoint.get("signature", {})
+        changed = sorted(key for key, value in signature.items() if previous_signature.get(key) != value)
+        if changed:
+            raise ValueError(
+                f"Checkpoint differs in {', '.join(changed)}. Use the original catalog and settings to resume, "
+                "or set ECHOFIND_WEIGHTS_DIR to a new directory for a separate run."
+            )
+        if not best_path.is_file():
+            raise FileNotFoundError(f"A resume requires the saved best checkpoint at {best_path}.")
+        model.load_state_dict(checkpoint["model_state_dict"])
+        history = checkpoint["history"]
+        best_val = checkpoint["best_val"]
+        best_epoch = checkpoint["best_epoch"]
+        print(f"Resume checkpoint: {len(history)} completed epoch(s)", flush=True)
+    elif initialize_from is not None:
+        checkpoint = torch.load(initialize_from, map_location="cpu", weights_only=True)
+        model.load_state_dict(checkpoint["model_state_dict"])
+        print(f"Initialized model from {initialize_from}", flush=True)
+
+    if check_only:
+        samples = batch_size * accumulation_steps
+        for name, loader in (("train", train_loader), ("validation", val_loader)):
+            subset = Subset(loader.dataset, range(min(samples, len(loader.dataset))))
+            probe = DataLoader(subset, **loader_options)
+            loss, examples = run_epoch(
+                model, probe, criterion, device, amp=amp, accumulation_steps=accumulation_steps,
+            )
+            print(f"{name}: {examples} readable examples, finite contrastive loss {loss:.4f}", flush=True)
+        print("Preflight passed. No training steps or checkpoint writes.")
+        return
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=config.LEARNING_RATE, weight_decay=config.WEIGHT_DECAY)
+    scaler = torch.amp.GradScaler("cuda", enabled=amp)
+    if history:
+        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        scaler.load_state_dict(checkpoint["scaler_state_dict"])
+
+    warmup = min(5, max(1, epochs // 10))
+    observed_durations = []
+    stop_reason = "epoch_limit"
+    for epoch in range(len(history), epochs):
+        if deadline is not None and observed_durations:
+            expected_duration = sum(observed_durations) / len(observed_durations)
+            if monotonic() + expected_duration + 15 >= deadline:
+                stop_reason = "time_limit"
+                print("Time budget reached. Exporting the best completed epoch.", flush=True)
+                break
+        if len(history) - best_epoch >= 15:
+            stop_reason = "validation_patience"
+            print("Early stopping: validation loss has not improved for 15 epochs.")
             break
-            
-    if writer is not None:
-        writer.close()
+        set_seed(config.RANDOM_SEED + epoch)
+        if epoch < warmup:
+            lr = config.LEARNING_RATE * (epoch + 1) / warmup
+        else:
+            progress = (epoch - warmup) / max(1, epochs - warmup - 1)
+            lr = 1e-6 + (config.LEARNING_RATE - 1e-6) * (1 + math.cos(math.pi * progress)) / 2
+        for group in optimizer.param_groups:
+            group["lr"] = lr
+        print(f"Epoch {epoch + 1}/{epochs} | learning rate {lr:.6g}", flush=True)
+        epoch_started = monotonic()
+        try:
+            train_loss, train_count = run_epoch(
+                model, train_loader, criterion, device, optimizer, scaler, amp=amp,
+                accumulation_steps=accumulation_steps, deadline=deadline,
+            )
+            val_loss, val_count = run_epoch(
+                model, val_loader, criterion, device, amp=amp,
+                accumulation_steps=accumulation_steps, deadline=deadline,
+            )
+        except EpochDeadlineReached:
+            stop_reason = "time_limit"
+            print("Time budget reached during an epoch. Exporting the best completed epoch.", flush=True)
+            break
+        duration = monotonic() - epoch_started
+        observed_durations.append(duration)
+        history.append({
+            "train_loss": train_loss, "val_loss": val_loss,
+            "train_examples": train_count, "val_examples": val_count,
+            "duration_seconds": round(duration, 2),
+        })
+        average_duration = sum(observed_durations) / len(observed_durations)
+        remaining = timedelta(seconds=round((epochs - epoch - 1) * average_duration))
+        print(
+            f"Train loss {train_loss:.4f} | validation loss {val_loss:.4f} | "
+            f"epoch time {timedelta(seconds=round(duration))} | ETA to epoch {epochs}: {remaining}",
+            flush=True,
+        )
+        if val_loss < best_val:
+            best_val, best_epoch = val_loss, epoch + 1
+            atomic_save({
+                "epoch": best_epoch, "val_loss": best_val, "encoder_state_dict": model.encoder.state_dict(),
+                "model_state_dict": model.state_dict(),
+            }, best_path)
+            atomic_save(model.encoder.state_dict(), encoder_path)
+        atomic_save({
+            "signature": signature, "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(), "scaler_state_dict": scaler.state_dict(),
+            "history": history, "best_val": best_val, "best_epoch": best_epoch,
+        }, last_path)
 
-    with open(os.path.join(config.RESULTS_DIR, 'history.json'), 'w') as f:
-        json.dump(history, f)
-        
-    print("\nFull training completed!")
-    print(f"Best Validation Loss: {best_val_loss:.4f}")
+    if not history:
+        raise RuntimeError("The training time limit expired before a complete epoch could be saved.")
+    best = torch.load(best_path, map_location="cpu", weights_only=True)
+    atomic_save(best["encoder_state_dict"], encoder_path)
+    (Path(config.RESULTS_DIR) / "history.json").write_text(json.dumps({
+        "epochs_completed": len(history), "best_epoch": best["epoch"], "best_val_loss": best["val_loss"],
+        "device": str(device), "catalog_files": count, "history": history,
+        "batch_size": batch_size, "accumulation_steps": accumulation_steps, "stop_reason": stop_reason,
+        "initialized_from": str(initialize_from) if initialize_from is not None else None,
+    }, indent=2), encoding="utf-8")
+    print(f"Training completed after {len(history)} epochs. Exported {encoder_path} from epoch {best['epoch']}.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--epochs", type=int, default=config.NUM_EPOCHS)
+    parser.add_argument("--batch-size", type=int, default=config.BATCH_SIZE)
+    parser.add_argument("--accumulation-steps", type=int, default=config.GRADIENT_ACCUMULATION_STEPS)
+    parser.add_argument("--time-limit-minutes", type=float, help="Stop training and export the best completed epoch.")
+    parser.add_argument("--initialize-from", type=Path, help="Start a separate run from saved SimCLR model weights.")
+    parser.add_argument("--require-cuda", action="store_true")
+    parser.add_argument("--check-only", action="store_true", help="Check the run with real audio and forward passes only.")
+    parser.add_argument("--no-amp", action="store_true", help="Use full precision.")
+    parser.add_argument("--no-cudnn", action="store_true", help="Use native CUDA kernels for convolutions.")
+    args = parser.parse_args()
+    try:
+        train(
+            args.epochs, args.batch_size, args.require_cuda,
+            use_amp=config.USE_AMP and not args.no_amp, use_cudnn=not args.no_cudnn,
+            accumulation_steps=args.accumulation_steps, time_limit_minutes=args.time_limit_minutes,
+            initialize_from=args.initialize_from, check_only=args.check_only,
+        )
+    except (ValueError, FileNotFoundError, RuntimeError) as error:
+        parser.exit(1, f"{'Preflight' if args.check_only else 'Training'} failed: {error}\n")
 
 
 if __name__ == "__main__":
-    train()
+    main()

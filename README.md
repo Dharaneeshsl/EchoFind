@@ -1,85 +1,44 @@
-# EchoFind: Shazam-Style Self-Supervised Audio Representation Learning & Music Retrieval
+# EchoFind
 
-![Pytest](https://img.shields.io/badge/Pytest-8%2F8%20Passed-brightgreen)
-![Docker](https://img.shields.io/badge/Docker-Verified-blue)
-![Python](https://img.shields.io/badge/Python-3.11-blue)
-![PyTorch](https://img.shields.io/badge/PyTorch-2.0%2B-orange)
-![CI/CD](https://img.shields.io/badge/CI%2FCD-GitHub%20Actions%20Green-brightgreen)
+EchoFind trains a SimCLR ResNet-18 encoder for music clip retrieval. It embeds overlapping windows of catalog recordings and ranks distinct tracks by cosine similarity to a query. The Streamlit app accepts an uploaded clip or generates a noisy query from a catalog track.
 
-EchoFind is a production-grade self-supervised audio representation learning system and Shazam-style music retrieval engine. It pretrains a ResNet-18 neural network on 8,000 FMA-Small audio tracks using **SimCLR contrastive learning (NT-Xent loss)** to produce 512-dimensional normalized embeddings for instant song identification under noise.
+## Set up
 
----
+Use Python 3.11. For GPU training, install matching CUDA-enabled PyTorch, TorchVision, and TorchAudio wheels before installing the remaining dependencies.
 
-## 🚀 Quick Start & Interview Demo
-
-### 1. Interactive Streamlit Web Demo
-Run the live web application to test Shazam song identification under background noise:
 ```bash
-streamlit run app.py
+python -m venv .venv
+# Activate the environment for your shell
+python -m pip install -r requirements.txt pytest
+python -m pytest tests/
 ```
-Open `http://localhost:8501` in your browser.
 
-### 2. Run Pytest Unit Test Suite
+Fetch and verify the original [FMA-Small audio and metadata](https://github.com/mdeff/fma#data).
+
 ```bash
-pytest tests/ --verbose
+python prepare_fma.py
 ```
 
-### 3. Docker Container Execution
-Build and run the containerized test suite:
+If you already have the two official ZIPs, use `python prepare_fma.py --archives <folder> --offline`. When the audio ZIP is stored separately, pass it with `--audio-archive <path>`. Re-running preparation after an interruption verifies and reuses the tracks already extracted. The default output is `data/fma_small/` and `data/fma_metadata/tracks.csv`. You can point EchoFind to existing files using `ECHOFIND_DATA_DIR`, `ECHOFIND_WEIGHTS_DIR`, and `ECHOFIND_RESULTS_DIR`.
+
+## Train and index
+
+Check the selected device, catalog split, and checkpoint compatibility before training. The check runs forward passes on real audio and leaves checkpoints untouched. Pass the same settings and environment variables you plan to use for training.
+
 ```bash
-docker build -t echofind:latest .
-docker run --rm echofind:latest
+python start_training.py --require-cuda --check-only
 ```
 
----
-
-## 🏗️ Project Architecture
-
-```text
-EchoFind/
-├── app.py                      # Interactive Streamlit Web Application
-├── audio_processing.py         # Log-Mel Spectrogram extraction & audio preprocessing
-├── augmentations.py            # Time/Frequency Masking & Noise augmentations
-├── model.py                    # ResNet-18 Encoder & SimCLR Projection Head
-├── loss.py                     # NT-Xent Contrastive Loss (AMP float16 safe)
-├── train.py                    # SimCLR Training with AMP & Gradient Accumulation
-├── start_training.py           # Dynamic environment verification & training runner
-├── retrieval.py                # FAISS & Cosine Similarity Shazam Retrieval Engine
-├── evaluate.py                 # Linear Probe & Evaluation pipeline
-├── submission.py               # Singleton AudioEncoder interface
-├── benchmark_retrieval.py      # Reproducible SNR & clip-length retrieval benchmark
-├── ablation.py                 # Reproducible label-efficiency & SVD rank ablation
-├── tests/                      # Pytest Unit Test Suite
-│   └── test_pipeline.py
-├── Dockerfile                  # Container build file
-├── .dockerignore               # Optimized Docker context ignore
-├── .github/workflows/ci.yml    # GitHub Actions CI/CD Pipeline
-└── RESULTS.md                  # Comprehensive Verification & Benchmark Report
-```
-
----
-
-## 🏋️ Pretraining & Evaluation
-
-### Start Training
 ```bash
-python start_training.py
-```
-- **Pretraining**: SimCLR contrastive learning on 8,000 audio tracks.
-- **Effective Batch Size**: 64 (Mini-batch 16 $\times$ 4 Accumulation Steps).
-- **Hardware Acceleration**: Automatic Mixed Precision (AMP `fp16`) on CUDA GPU.
-- **Checkpointing**: Saves checkpoints to `weights/best_model.pth` and `weights/encoder.pth`.
-
-### Run Benchmarks & Ablations
-```bash
-python benchmark_retrieval.py
-python ablation.py
+python start_training.py --require-cuda
+python build_index.py
+python benchmark_retrieval.py --samples 50
+python evaluate.py
+python -m streamlit run app.py
 ```
 
----
+The training default is 100 epochs with early stopping on validation loss. Each completed epoch reports its elapsed time and the estimated time to the configured epoch limit. Re-running the same command resumes from `weights/last_model.pth`. The best validation checkpoint is saved to `weights/best_model.pth`, and training exports `weights/encoder.pth` for inference. Use a new weights directory to start a separate training run. The retrieval index is tied to the exported encoder and should be rebuilt when weights change.
 
-## 🧪 Testing & CI/CD Pipeline
-Every pull request and push to `main` executes:
-- Environment & setup verification (`python test_setup.py`)
-- Full Pytest test suite (`pytest tests/`)
-- Container image build (`docker build -t echofind:latest .`)
+Benchmark Recall@1 and Recall@5 describe identification among the indexed tracks using noisy excerpts. See [RESULTS.md](RESULTS.md) for the status of trained weights and benchmarks.
+
+If the default CUDA run fails during backpropagation, try `python start_training.py --require-cuda --batch-size 2 --no-cudnn --no-amp`. Set a new weights directory if resuming with different training settings.

@@ -88,7 +88,8 @@ def test_load_fma_labels_zero_padded_keys(tmp_path):
 
     # Create dummy tracks.csv with FMA structure
     csv_content = (
-        "track,,genre_top\n"
+        ",track,track\n"
+        ",title,genre_top\n"
         "track_id,,\n"
         "2,dummy,Rock\n"
         "134,dummy,Hip-Hop\n"
@@ -102,11 +103,18 @@ def test_load_fma_labels_zero_padded_keys(tmp_path):
     assert labels["000002.mp3"] != labels["000134.mp3"]
 
 
-def test_retrieval_system_search_modes(tmp_path):
+@pytest.fixture
+def encoder_checkpoint(tmp_path):
+    checkpoint = tmp_path / "encoder.pth"
+    torch.save(ResNetEncoder().state_dict(), checkpoint)
+    return checkpoint
+
+
+def test_retrieval_system_search_modes(tmp_path, encoder_checkpoint):
     """Verify AudioRetrievalSystem operates correctly under both FAISS and brute-force modes."""
     import soundfile as sf
     
-    retrieval = AudioRetrievalSystem()
+    retrieval = AudioRetrievalSystem(encoder_checkpoint, device='cpu')
     dim = config.EMBEDDING_DIM
     v1 = np.random.randn(dim).astype(np.float32)
     v1 /= np.linalg.norm(v1)
@@ -130,13 +138,26 @@ def test_retrieval_system_search_modes(tmp_path):
     retrieval.save_index(save_path)
     retrieval.load_index(save_path)
     
-    results_loaded = retrieval.predict_track(audio_path, top_k=1)
+    results_loaded = retrieval.predict_track(audio_path, top_k=5)
     assert len(results_loaded) == 1
     assert results_loaded[0][0] == "000001.mp3"
 
 
-def test_submission_caching():
+def test_audio_and_weights_are_required(tmp_path):
+    from audio_processing import load_audio
+
+    with pytest.raises(FileNotFoundError, match="Trained encoder missing"):
+        AudioRetrievalSystem(tmp_path / "missing.pth")
+    invalid_audio = tmp_path / "invalid.wav"
+    invalid_audio.write_bytes(b"this is not an audio file")
+    with pytest.raises(ValueError, match="Could not decode"):
+        load_audio(invalid_audio)
+    with pytest.raises(FileNotFoundError, match="tracks.csv"):
+        load_fma_labels(str(tmp_path))
+
+
+def test_submission_caching(encoder_checkpoint):
     """Verify submission module reuses encoder instance across calls."""
-    enc1 = submission.get_default_encoder()
-    enc2 = submission.get_default_encoder()
+    enc1 = submission.get_default_encoder(encoder_checkpoint)
+    enc2 = submission.get_default_encoder(encoder_checkpoint)
     assert enc1 is enc2

@@ -28,11 +28,11 @@ def run_ablation(max_files: int = 1000):
     
     encoder = ResNetEncoder(embedding_dim=config.EMBEDDING_DIM).to(device)
     if os.path.exists(weights_path):
-        ckpt = torch.load(weights_path, map_location=device)
+        ckpt = torch.load(weights_path, map_location=device, weights_only=True)
         encoder.load_state_dict(ckpt['encoder_state_dict'] if 'encoder_state_dict' in ckpt else ckpt)
         print(f"Loaded encoder from {weights_path}")
     else:
-        print("Warning: encoder weights not found. Using random init.")
+        raise FileNotFoundError(f"Trained encoder missing at {weights_path}.")
     encoder.eval()
     
     label_dict = load_fma_labels(config.DATA_DIR)
