@@ -6,7 +6,6 @@ from pathlib import Path, PurePosixPath
 import shutil
 import stat
 import subprocess
-import tempfile
 from zipfile import ZipFile
 from zlib import crc32
 
@@ -110,11 +109,12 @@ def extract_audio(source, destination):
 
 def extract_metadata(source, destination):
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with ZipFile(source) as archive, tempfile.TemporaryDirectory(dir=destination.parent) as scratch:
-        temporary = Path(scratch) / "tracks.csv"
-        with archive.open("fma_metadata/tracks.csv") as tracks, temporary.open("wb") as output:
+    # Write beside the destination: a private temporary folder would pass its Windows permissions to the file.
+    partial = destination.with_suffix(".csv.partial")
+    with ZipFile(source) as archive:
+        with archive.open("fma_metadata/tracks.csv") as tracks, partial.open("wb") as output:
             shutil.copyfileobj(tracks, output)
-        temporary.replace(destination)
+    partial.replace(destination)
 
 
 def main():

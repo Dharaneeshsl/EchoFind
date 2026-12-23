@@ -97,6 +97,32 @@ class AddNoise:
         return spectrogram + noise
 
 
+def mix_noise(waveform: torch.Tensor, snr_db: float, color: float = 0.0, rng=np.random) -> torch.Tensor:
+    """Add noise at a signal-to-noise ratio. Color 0 is white, 1 is pink, 2 is brown."""
+    signal_rms = waveform.square().mean().sqrt()
+    if signal_rms <= 1e-8:
+        return waveform
+    noise = rng.standard_normal(waveform.shape[-1])
+    if color:
+        spectrum = np.fft.rfft(noise)
+        spectrum *= np.maximum(np.arange(len(spectrum)), 1) ** (-color / 2)
+        noise = np.fft.irfft(spectrum, n=len(noise))
+    noise = torch.from_numpy(noise.astype(np.float32))
+    noise *= signal_rms * 10 ** (-snr_db / 20) / noise.square().mean().sqrt()
+    return waveform + noise
+
+
+class WaveformNoise:
+    """Randomly shorten a clip and add colored noise, as in a real recording of a query."""
+
+    def __call__(self, waveform: torch.Tensor) -> torch.Tensor:
+        if np.random.random() < config.SHORT_CLIP_PROB:
+            waveform = waveform[..., :int(np.random.uniform(*config.SHORT_CLIP_SECONDS) * config.SAMPLE_RATE)]
+        if np.random.random() < config.WAVEFORM_NOISE_PROB:
+            waveform = mix_noise(waveform, np.random.uniform(*config.WAVEFORM_SNR_DB), np.random.uniform(0, 2))
+        return waveform
+
+
 class RandomGain:
     """Random gain (volume scaling) augmentation."""
     

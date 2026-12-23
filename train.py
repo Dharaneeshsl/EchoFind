@@ -131,6 +131,10 @@ def train(
         "temperature": config.TEMPERATURE,
         "seed": config.RANDOM_SEED,
         "validation_fraction": config.VAL_SPLIT,
+        "waveform_augmentation": repr((
+            config.WAVEFORM_NOISE_PROB, config.WAVEFORM_SNR_DB, config.SHORT_CLIP_PROB,
+            config.SHORT_CLIP_SECONDS, config.VAL_SNR_DB,
+        )),
     }
     indices = np.random.default_rng(config.RANDOM_SEED).permutation(count).tolist()
     val_size = max(2, min(count - 2, int(config.VAL_SPLIT * count)))
@@ -138,9 +142,12 @@ def train(
     loader_options = dict(
         batch_size=batch_size, num_workers=config.NUM_WORKERS,
         collate_fn=collate_fn, pin_memory=device.type == "cuda",
+        persistent_workers=config.NUM_WORKERS > 0,
     )
     train_loader = DataLoader(Subset(dataset, indices[val_size:]), shuffle=True, **loader_options)
-    val_loader = DataLoader(Subset(validation, indices[:val_size]), **loader_options)
+    # Persistent validation workers stay idle during training, so keep fewer of them.
+    val_options = {**loader_options, "num_workers": (config.NUM_WORKERS + 1) // 2}
+    val_loader = DataLoader(Subset(validation, indices[:val_size]), **val_options)
     print(f"Catalog: {count} files | train: {count - val_size} | validation: {val_size}", flush=True)
 
     model = SimCLRModel().to(device)

@@ -8,7 +8,7 @@ from torch.utils.data.dataloader import default_collate
 
 import config
 from audio_processing import CLIP_SAMPLES, clip_spectrogram, find_audio_files, load_audio
-from augmentations import AudioAugmentationPipeline, PitchShift, TimeStretch
+from augmentations import AudioAugmentationPipeline, PitchShift, TimeStretch, WaveformNoise, mix_noise
 
 
 class ContrastiveAudioDataset(Dataset):
@@ -20,6 +20,7 @@ class ContrastiveAudioDataset(Dataset):
         if not self.audio_files:
             raise ValueError(f"No audio files found in {data_dir}. Extract FMA-Small or set ECHOFIND_DATA_DIR.")
         self.spectrogram_aug = AudioAugmentationPipeline() if augment else None
+        self.waveform_noise = WaveformNoise() if augment else None
         self.pitch_shift = PitchShift() if augment and use_pitch_shift else None
         self.time_stretch = TimeStretch() if augment and use_time_stretch else None
         self.deterministic = deterministic
@@ -65,7 +66,10 @@ class ContrastiveAudioDataset(Dataset):
             return None
 
         if self.deterministic:
-            return clip_spectrogram(waveform, offsets[0]), clip_spectrogram(waveform, offsets[1])
+            # Validate the retrieval task: match a clean catalog window to a noisy query.
+            query = waveform[..., offsets[1]:offsets[1] + CLIP_SAMPLES]
+            query = mix_noise(query, config.VAL_SNR_DB, rng=np.random.default_rng(idx))
+            return clip_spectrogram(waveform, offsets[0]), clip_spectrogram(query, 0)
 
         def make_view(offset):
             clip = waveform[..., offset:offset + CLIP_SAMPLES]
@@ -73,7 +77,9 @@ class ContrastiveAudioDataset(Dataset):
                 clip = self.pitch_shift(clip)
             if self.time_stretch is not None and np.random.random() > 0.5:
                 clip = self.time_stretch(clip)
-            spec = clip_spectrogram(clip)
+            if self.waveform_noise is not None:
+                clip = self.waveform_noise(clip)
+            spec = clip_spectrogram(clip, 0)
             return self.spectrogram_aug(spec) if self.spectrogram_aug is not None else spec
 
         return make_view(offsets[0]), make_view(offsets[1])

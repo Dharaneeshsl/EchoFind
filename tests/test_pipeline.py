@@ -161,3 +161,31 @@ def test_submission_caching(encoder_checkpoint):
     enc1 = submission.get_default_encoder(encoder_checkpoint)
     enc2 = submission.get_default_encoder(encoder_checkpoint)
     assert enc1 is enc2
+
+
+def test_mix_noise_hits_requested_snr():
+    from augmentations import mix_noise
+
+    clean = torch.sin(torch.arange(22050) * 0.1).unsqueeze(0)
+    for color in (0.0, 1.0, 2.0):
+        noise = mix_noise(clean, 5.0, color) - clean
+        snr = 10 * torch.log10(clean.square().mean() / noise.square().mean())
+        assert abs(snr.item() - 5.0) < 0.1
+    silence = torch.zeros(1, 22050)
+    assert torch.equal(mix_noise(silence, 5.0), silence)
+
+
+def test_dataset_views_are_noisy_and_fixed_size(tmp_path):
+    import soundfile as sf
+    from audio_processing import CLIP_FRAMES
+    from dataset import ContrastiveAudioDataset
+
+    sf.write(tmp_path / "track.wav", np.random.default_rng(0).normal(0, 0.1, 22050 * 8), 22050)
+    training = ContrastiveAudioDataset(tmp_path)
+    for _ in range(20):
+        for view in training[0]:
+            assert view.shape == (1, config.N_MELS, CLIP_FRAMES)
+            assert torch.isfinite(view).all()
+    validation = ContrastiveAudioDataset(tmp_path, augment=False, deterministic=True)
+    first, second = validation[0], validation[0]
+    assert all(torch.equal(a, b) for a, b in zip(first, second))

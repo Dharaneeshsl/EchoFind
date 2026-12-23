@@ -32,10 +32,10 @@ def main():
     print("=" * 60)
     
     steps = [
-        ("python train.py", "Training encoder"),
-        ("python build_index.py", "Building retrieval index"),
-        ("python evaluate.py", "Evaluating linear probe"),
-        ("python visualize.py", "Generating visualizations")
+        (f'"{sys.executable}" train.py', "Training encoder"),
+        (f'"{sys.executable}" build_index.py', "Building retrieval index"),
+        (f'"{sys.executable}" evaluate.py', "Evaluating linear probe"),
+        (f'"{sys.executable}" visualize.py', "Generating visualizations")
     ]
     
     # Ask user which steps to run

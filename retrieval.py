@@ -1,4 +1,5 @@
 """Search a catalog of real recordings using trained EchoFind embeddings."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import pickle
@@ -16,6 +17,20 @@ try:
     import faiss
 except ImportError:
     faiss = None
+
+
+def catalog_windows(path):
+    """Return spectrograms of overlapping five-second windows, or None if unreadable."""
+    try:
+        waveform = load_audio(path)
+    except ValueError as error:
+        print(f"Skipping {path}: {error}", flush=True)
+        return None
+    last_start = max(0, waveform.shape[-1] - CLIP_SAMPLES)
+    windows = list(range(0, last_start + 1, CLIP_SAMPLES // 2))
+    if windows[-1] != last_start:
+        windows.append(last_start)
+    return torch.stack([clip_spectrogram(waveform, offset) for offset in windows])
 
 
 class AudioRetrievalSystem:
@@ -37,19 +52,13 @@ class AudioRetrievalSystem:
         if max_tracks is not None:
             files = files[:max_tracks]
         database = {}
-        for path in files:
-            try:
-                waveform = load_audio(path)
-            except ValueError as error:
-                print(f"Skipping {path}: {error}", flush=True)
-                continue
-            track_id = path.relative_to(data_dir).as_posix()
-            last_start = max(0, waveform.shape[-1] - CLIP_SAMPLES)
-            windows = list(range(0, last_start + 1, CLIP_SAMPLES // 2))
-            if windows[-1] != last_start:
-                windows.append(last_start)
-            chunks = [clip_spectrogram(waveform, offset) for offset in windows]
-            database[track_id] = self.audio_encoder.embed_batch(torch.stack(chunks))
+        with ThreadPoolExecutor(max(1, config.NUM_WORKERS)) as pool:
+            # Decode in groups so spectrograms waiting for the encoder stay bounded in memory.
+            for start in range(0, len(files), 64):
+                group = files[start:start + 64]
+                for path, windows in zip(group, pool.map(catalog_windows, group)):
+                    if windows is not None:
+                        database[path.relative_to(data_dir).as_posix()] = self.audio_encoder.embed_batch(windows)
         if not database:
             raise ValueError(f"No decodable tracks found in {data_dir}.")
         self.database = database

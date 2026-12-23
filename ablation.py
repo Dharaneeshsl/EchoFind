@@ -56,7 +56,7 @@ def run_ablation(max_files: int = 1000):
                 emb = encoder(spec).cpu().numpy().flatten()
                 
                 track_id = os.path.basename(f)
-                genre_label = label_dict.get(track_id, label_dict.get(track_id.split('.')[0], 0))
+                genre_label = label_dict[track_id]
                 
                 embeddings.append(emb)
                 labels.append(genre_label)
@@ -79,15 +79,14 @@ def run_ablation(max_files: int = 1000):
     sweep_results = {}
     
     print("\n[Real Label Efficiency Sweep]")
+    X_pool, X_test, y_pool, y_test = train_test_split(
+        embeddings, labels, test_size=0.2, random_state=config.RANDOM_SEED
+    )
+    order = np.random.default_rng(config.RANDOM_SEED).permutation(len(X_pool))
     for ratio in ratios:
-        if ratio == 1.00:
-            X_train, y_train = embeddings, labels
-            X_test, y_test = embeddings, labels
-        else:
-            X_train, X_test, y_train, y_test = train_test_split(
-                embeddings, labels, train_size=ratio, random_state=config.RANDOM_SEED
-            )
-            
+        # Ratios are fractions of the labeled pool. The test tracks are the same for every ratio.
+        rows = order[:max(1, round(len(X_pool) * ratio))]
+        X_train, y_train = X_pool[rows], y_pool[rows]
         clf = LogisticRegression(max_iter=500, random_state=config.RANDOM_SEED)
         clf.fit(X_train, y_train)
         preds = clf.predict(X_test)

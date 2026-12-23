@@ -1,6 +1,7 @@
 """
 Evaluation script for linear probe and semantic verification.
 """
+from concurrent.futures import ThreadPoolExecutor
 import torch
 import torch.nn as nn
 from torch.utils.data import Dataset, DataLoader
@@ -33,6 +34,15 @@ class LabeledAudioDataset(Dataset):
         
         spectrogram = clip_spectrogram(load_audio(audio_path))
         return spectrogram, label, track_id
+
+
+def is_readable(path):
+    try:
+        load_audio(path)
+    except ValueError as error:
+        print(f"Skipping {path}: {error}")
+        return False
+    return True
 
 
 def extract_embeddings(
@@ -199,14 +209,10 @@ def linear_probe_evaluation(
     label_dict = load_fma_labels(data_dir)
     
     audio_files, labels, track_ids = [], [], []
-    for path in find_audio_files(data_dir):
-        if path.name not in label_dict:
-            continue
-        try:
-            load_audio(path)
-        except ValueError as error:
-            print(f"Skipping {path}: {error}")
-            continue
+    candidates = [path for path in find_audio_files(data_dir) if path.name in label_dict]
+    with ThreadPoolExecutor(max(1, config.NUM_WORKERS)) as pool:
+        readable = list(pool.map(is_readable, candidates))
+    for path in (path for path, ok in zip(candidates, readable) if ok):
         audio_files.append(path)
         labels.append(label_dict[path.name])
         track_ids.append(path.name)

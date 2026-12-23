@@ -37,8 +37,10 @@ python evaluate.py
 python -m streamlit run app.py
 ```
 
-The training default is 100 epochs with early stopping on validation loss. Each completed epoch reports its elapsed time and the estimated time to the configured epoch limit. Re-running the same command resumes from `weights/last_model.pth`. The best validation checkpoint is saved to `weights/best_model.pth`, and training exports `weights/encoder.pth` for inference. Use a new weights directory to start a separate training run. The retrieval index is tied to the exported encoder and should be rebuilt when weights change.
+On Windows, `powershell -ExecutionPolicy Bypass -File train_all.ps1` runs training, indexing, the benchmark, and the genre probe in one resumable command. Pass `-RunName <name>` to start a separate run. Add `-CheckOnly` for the preflight.
 
-Benchmark Recall@1 and Recall@5 describe identification among the indexed tracks using noisy excerpts. See [RESULTS.md](RESULTS.md) for the status of trained weights and benchmarks.
+The training default is 100 epochs with early stopping on validation loss. Each completed epoch reports its elapsed time and the estimated time to the configured epoch limit. By default, checkpoints go to `weights/simclr-b128/` and reports to `results/simclr-b128/`. Re-running the same command resumes from `last_model.pth`. The best validation checkpoint is saved to `best_model.pth`, and training exports `encoder.pth` for inference. Use a new weights directory to start a separate training run. The retrieval index is tied to the exported encoder and should be rebuilt when weights change.
 
-If the default CUDA run fails during backpropagation, try `python start_training.py --require-cuda --batch-size 2 --no-cudnn --no-amp`. Set a new weights directory if resuming with different training settings.
+Benchmark Recall@1 and Recall@5 describe identification among the indexed tracks using noisy excerpts. See [RESULTS.md](RESULTS.md) for the measured results.
+
+If the default CUDA run fails during backpropagation, try `python start_training.py --require-cuda --batch-size 16 --accumulation-steps 8 --no-cudnn --no-amp`, which keeps 128 tracks in each contrastive batch. Set a new weights directory if resuming with different training settings.
